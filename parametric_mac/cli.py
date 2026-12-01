@@ -87,6 +87,8 @@ def main(argv=None):
     train.add_argument('--scheduler', choices=('original', 'plateau'), default=None)
     train.add_argument('--early-stopping-patience', type=int, default=None)
     train.add_argument('--performance-profile', type=Path, help='Use a recommendation measured on these recordings and hardware')
+    resume = sub.add_parser("resume", help="Continue a saved desktop training run")
+    resume.add_argument("run", type=Path)
     tune = sub.add_parser('tune', help='Benchmark bounded disposable training trials; never exports a playback model')
     tune.add_argument('project', type=Path)
     tune.add_argument('--device', choices=('auto','mps','cpu','cuda'), default='auto')
@@ -124,6 +126,9 @@ def main(argv=None):
                 'scheduler':args.scheduler, 'early_stopping_patience':args.early_stopping_patience}.items() if value is not None}
             run_training(args.project, args.device, args.epochs, args.batch, args.dry_run, args.architecture,
                          args.input_pad_db, args.warm_start, performance, args.performance_profile)
+        elif args.command == "resume":
+            from .training import resume_training
+            resume_training(args.run)
         elif args.command == 'tune':
             from .benchmark import tune
             tune(args.project, args.device, args.architecture, args.batches, args.steps, args.warmup, args.timeout, args.max_trials)

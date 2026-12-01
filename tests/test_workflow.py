@@ -166,7 +166,7 @@ def test_delay_is_applied_after_the_window(project):
     assert any('model context' in e for e in check_project(project).errors)
 
 
-def test_latest_capture_project_overrides_stale_exports(project):
+def save_native_project(project):
     from nam.capture.params import KnobSpec
     from nam.capture.project import CaptureProject, KnobModel, CaptureEntryModel, WindowModel, save_project
     data = read_json(project / 'data.json')
@@ -182,6 +182,10 @@ def test_latest_capture_project_overrides_stale_exports(project):
     for path in project.glob('*.wav'):
         sf.write(path, x, 48000, subtype='PCM_24')
     save_project(capture, project)
+
+
+def test_latest_capture_project_overrides_stale_exports(project):
+    save_native_project(project)
     edit(project, 'data', lambda d: d.update(train=[], validation=[]))
     out = prepare_run(project, 'cpu', 1, 1)
     assert len(read_json(out / 'data.json')['train']) == 3

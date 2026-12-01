@@ -279,7 +279,10 @@ class ShellMixin:
 
     def closeEvent(self, event):
         if self.process or self._worker:
-            QMessageBox.information(self, "Job running", "Stop the job or cancel the recording and wait before closing.")
+            message = ("Pause or stop training and wait before closing."
+                       if self.process and self.command in ("train", "resume")
+                       else "Stop the job or cancel the recording and wait before closing.")
+            QMessageBox.information(self, "Job running", message)
             event.ignore()
             return
         super().closeEvent(event)

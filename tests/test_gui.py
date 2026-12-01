@@ -2,7 +2,10 @@
 import os
 import subprocess
 import sys
-from test_workflow import project
+import pytest
+from parametric_mac.checks import read_json
+from parametric_mac.training import resumable_run, resume_training
+from test_workflow import project, save_native_project
 
 SCRIPT = '''
 from parametric_mac import device_rates
@@ -289,3 +292,112 @@ def test_gui_workflow_and_job_controls(project, tmp_path):
                             env=env, capture_output=True, text=True, timeout=180)
     assert result.returncode == 0, result.stdout + result.stderr
     assert 'GUI workflow check passed' in result.stdout
+
+
+PAUSE_RESUME_SCRIPT = """
+import sys
+from parametric_mac import device_rates
+device_rates._live_halves = lambda: []
+from pathlib import Path
+from PySide6.QtWidgets import QApplication
+from PySide6.QtTest import QTest
+from parametric_mac.gui import MacWindow
+
+def wait_until(predicate):
+    for _ in range(6000):
+        if predicate():
+            return
+        QTest.qWait(10)
+    raise AssertionError(window.train_log.toPlainText())
+
+app = QApplication([])
+window = MacWindow()
+window.resize(800, 680)
+window.show()
+window._open_project(Path(sys.argv[1]))
+window.go_to_step("train")
+mode, architecture = sys.argv[2:]
+total = 6 if architecture == "a2-dual" else 3
+pause_at = 4 if architecture == "a2-dual" else 1
+if mode == "pause":
+    window.model_architecture.setCurrentIndex(window.model_architecture.findData(architecture))
+    window.device.setCurrentIndex(window.device.findData("cpu"))
+    window.epochs.setValue(3)
+    window.batch.setValue(2)
+    assert window.train_button.isEnabled()
+    window.train_button.click()
+    wait_until(window.pause_button.isVisible)
+    if pause_at > 1:
+        wait_until(lambda: len(window._epoch_started) >= pause_at)
+    window.pause_button.click()
+    assert "Pausing after this round" in window.status_label.text()
+    wait_until(lambda: window.process is None)
+    assert f"Paused after {pause_at} of {total} rounds" in window.status_label.text(), window.train_log.toPlainText()
+    assert window.resume_button.isEnabled()
+else:
+    assert window.resume_panel.isVisible()
+    assert f"{pause_at}/{total} rounds" in window.resume_runs.currentText()
+    assert window.pages.currentWidget().horizontalScrollBar().maximum() == 0
+    window.epochs.setValue(1)  # Resume uses the original target.
+    window.resume_button.click()
+    wait_until(lambda: window.process is None)
+    log = window.train_log.toPlainText()
+    assert "Restored all states from the checkpoint" in log, log
+    assert f"Epoch 1/{total} started" not in log, log
+    assert f"Epoch {pause_at + 1}/{total} started" in log, log
+    assert f"Epoch {total} finished." in log, log
+    assert "Training finished" in window.status_label.text(), log
+    assert window.resume_panel.isHidden()
+assert window.close()
+"""
+
+
+@pytest.mark.parametrize("architecture", ["auto", "a2-dual"])
+def test_pause_and_resume_after_reopening(project, architecture):
+    import torch
+
+    save_native_project(project)
+    env = {**os.environ, "QT_QPA_PLATFORM": "offscreen", "OMP_NUM_THREADS": "2"}
+    command = [sys.executable, "-c", PAUSE_RESUME_SCRIPT, str(project)]
+    paused = subprocess.run([*command, "pause", architecture], env=env, capture_output=True, text=True, timeout=90)
+    assert paused.returncode == 0, paused.stdout + paused.stderr
+    run, = (project / "outputs").iterdir()
+    dual = architecture == "a2-dual"
+    total = 6 if dual else 3
+    pause_at = 4 if dual else 1
+    assert resumable_run(run) == (pause_at, total)
+    phase = run / "tiers" / "nano" if dual else run
+    checkpoint, = phase.glob("lightning_logs/version_*/checkpoints/checkpoint_epoch_epoch=0000.ckpt")
+    if dual:
+        assert not (run / "model_parametric.nam").exists()
+        standard_log = run / "tiers" / "standard" / "training.log"
+        completed_standard = standard_log.read_bytes()
+    first = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    assert read_json(run / "status.json") == {"status": "paused", "completed_epochs": pause_at, "total_epochs": total}
+    original_config = (run / "learning.json").read_bytes()
+
+    wav = project / "train-0.wav"
+    original_audio = wav.read_bytes()
+    wav.write_bytes(original_audio + b"changed")
+    with pytest.raises(ValueError, match="Training audio changed"):
+        resume_training(run)
+    assert read_json(run / "status.json")["status"] == "paused"
+    wav.write_bytes(original_audio)
+
+    resumed = subprocess.run([*command, "resume", architecture], env=env, capture_output=True, text=True, timeout=90)
+    assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+    assert list((project / "outputs").iterdir()) == [run]
+    assert (run / "learning.json").read_bytes() == original_config
+    assert read_json(run / "status.json")["status"] == "exported"
+    assert read_json(run / "model_parametric.nam")["architecture"] == (
+        "SlimmableContainer" if dual else "ConcatWaveNet")
+    assert read_json(phase / "metrics.json")["epoch"] == 3
+    if dual:
+        assert standard_log.read_bytes() == completed_standard
+    last_path, = checkpoint.parent.glob("checkpoint_epoch_epoch=0002.ckpt")
+    last = torch.load(last_path, map_location="cpu", weights_only=True)
+    assert last["global_step"] == 3 * first["global_step"]
+    first_state = next(iter(first["optimizer_states"][0]["state"].values()))
+    last_state = next(iter(last["optimizer_states"][0]["state"].values()))
+    assert last_state["step"].item() == 3 * first_state["step"].item()
+    assert last["lr_schedulers"][0]["last_epoch"] == first["lr_schedulers"][0]["last_epoch"] + 2

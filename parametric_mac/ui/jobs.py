@@ -9,6 +9,7 @@ from PySide6.QtCore import QProcess, QProcessEnvironment, QTimer
 
 from ..workflow import takes_to_record, write_state
 from ..checks import read_json
+from ..training import PAUSE_REQUEST
 from .copy import check_errors, minutes_left, parse_epoch_finished
 
 JOB_OUTPUT_TAIL = 200_000  # characters kept for the failure check; the full text is in the log
@@ -61,7 +62,11 @@ class JobsMixin:
                 self.status_label.setText('Choose Standard or Nano to benchmark one model size at a time.')
                 return
             self._performance_report = None
+        saved = self.resume_runs.currentData() if command == "resume" else None
+        if command == "resume" and saved is None:
+            return
         self.stopping = False
+        self._pause_pending = False
         self.command = command
         self._run_folder = None
         self._log_buffer = ""
@@ -72,7 +77,7 @@ class JobsMixin:
         self.train_progress.setValue(0)
         self.train_metric.setText("")
         self.training_chart.clear()
-        self.training_chart.set_total(self.epochs.value())
+        self.training_chart.set_total(saved[2] if saved else self.epochs.value())
         process = QProcess(self)
         process.setProcessChannelMode(QProcess.MergedChannels)
         env = QProcessEnvironment.systemEnvironment()
@@ -84,6 +89,8 @@ class JobsMixin:
         if command == "qualify":
             self._run_folder = self._selected_run
             args = ["-m", "parametric_mac", "qualify", str(self._run_folder), "--input-pad-db", str(self.playback_pad.value())]
+        elif saved:
+            args = ["-m", "parametric_mac", "resume", saved[0]]
         else:
             args = ["-m", "parametric_mac", command, str(self.project_dir), "--architecture", self.model_architecture.currentData()]
         if command == 'tune':
@@ -133,6 +140,7 @@ class JobsMixin:
                 self._performance_report = Path(line.removeprefix("Performance report: ").strip())
             if line.startswith("Run folder: "):
                 self._run_folder = Path(line.removeprefix("Run folder: ").strip())
+                self._sync_states()
             match = re.search(r"Epoch (\d+)/(\d+) started", line)
             if match:
                 self._show_round(*map(int, match.groups()))
@@ -167,6 +175,17 @@ class JobsMixin:
         command, output, stopped = self.command, getattr(self, "_job_output", ""), self.stopping
         self._reset_process()
         self._refresh_runs()
+        if command in ("train", "resume") and self._run_folder:
+            from .pages.listen import read_json as saved_json
+            state = saved_json(self._run_folder / "status.json")
+            if state.get("status") == "paused":
+                index = next((i for i in range(self.resume_runs.count())
+                              if self.resume_runs.itemData(i)[0] == str(self._run_folder)), -1)
+                if index >= 0:
+                    self.resume_runs.setCurrentIndex(index)
+                done, total = state["completed_epochs"], state["total_epochs"]
+                self.status_label.setText(f"Paused after {done} of {total} rounds. You can close the app and resume later.")
+                return
         self._after_job(command, code, output, stopped)
 
     def _after_job(self, command: str, code: int, output: str, stopped: bool = False) -> None:
@@ -207,6 +226,10 @@ class JobsMixin:
             self.train_progress.setValue(100)
             self.status_label.setText("Training finished. Open Listen for playback qualification and listening.")
             self._sync_states()
+            return
+        if command == "resume":
+            self.status_label.setText("Could not resume training. Open the log for details.")
+            self.train_log_toggle.setChecked(True)
             return
         # Only the real error: Apple GPU runs also log harmless lines that mention "MPS" or "memory".
         memory = re.search(r"out of memory", output, re.IGNORECASE) is not None
@@ -251,11 +274,23 @@ class JobsMixin:
         self.batch.setValue(1)
         self._start("train")
 
+    def _pause_training(self):
+        if not self.process or not self._run_folder or self.stopping or self._pause_pending:
+            return
+        try:
+            (self._run_folder / PAUSE_REQUEST).touch()
+        except OSError as exc:
+            self.status_label.setText(f"Could not request a pause. {exc}")
+            return
+        self._pause_pending = True
+        self.status_label.setText("Pausing after this round. Wait for the checkpoint before closing.")
+        self._sync_states()
+
     def _stop(self):
         if not self.process:
             return
         self.stopping = True
-        self.stop_button.setEnabled(False)
+        self._sync_states()
         self.status_label.setText("Stopping. The trainer saves its work first; wait before you close the app…")
         process = self.process
         if os.name == "posix" and process.processId():

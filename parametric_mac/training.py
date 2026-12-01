@@ -5,6 +5,7 @@ import copy
 import json
 import os
 import platform
+import re
 import sys
 import uuid
 import hashlib
@@ -13,6 +14,10 @@ from . import UPSTREAM_REV
 from .checks import absolute_data, check_project, read_json
 from .architectures import apply_architecture, is_film, is_dual, FILM_FACTORY
 from .workflow import read_state
+
+
+PAUSE_REQUEST = ".pause-training"
+EPOCH_CHECKPOINT = re.compile(r"checkpoint_epoch_epoch=(\d+)(?:-v\d+)?\.ckpt")
 
 
 def select_device(requested="auto"):
@@ -160,13 +165,7 @@ def prepare_run(directory, device="auto", epochs=200, batch=4, architecture=None
             paths.update(merged[k] for k in ('x_path', 'y_path'))
     manifest['performance'] = settings
     manifest['hardware'] = tuning.hardware(selected)
-    manifest["audio_sha256"] = {}
-    for path in sorted(paths):
-        digest = hashlib.sha256()
-        with open(path, "rb") as source:
-            while chunk := source.read(1024 * 1024):
-                digest.update(chunk)
-        manifest["audio_sha256"][path] = digest.hexdigest()
+    manifest["audio_sha256"] = {path: _audio_hash(path) for path in sorted(paths)}
     manifest['performance_context'] = tuning.context(baseline_model, baseline_data, manifest)
     if recommendation is not None and recommendation.get('context') != manifest['performance_context']:
         raise ValueError('Benchmark recommendation does not match the recordings, model, losses or starting weights; benchmark this project again')
@@ -204,58 +203,165 @@ def finish_exports(out):
         atomic_write_json(path, model)
 
 
+def _audio_hash(path):
+    with open(path, "rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def _checkpoint(run, target):
+    candidates = []
+    for folder in (run / "checkpoints", *run.glob("lightning_logs/version_*/checkpoints")):
+        for path in folder.glob("checkpoint_epoch_*.ckpt"):
+            match = EPOCH_CHECKPOINT.fullmatch(path.name)
+            if match and path.is_file() and int(match[1]) + 1 < target:
+                candidates.append((int(match[1]) + 1, path))
+    return max(candidates, key=lambda item: (item[0], item[1].stat().st_mtime_ns), default=(0, None))
+
+
+def _status(run):
+    path = run / "status.json"
+    return read_json(path) if path.is_file() else {}
+
+
+def _phases(run, manifest):
+    if is_dual(manifest.get("model_architecture")):
+        return [(run / "tiers" / tier, tier.capitalize()) for tier in ("standard", "nano")]
+    return [(run, "")]
+
+
+def _finished_phase(run):
+    state = _status(run)
+    return state.get("status") == "exported" and (run / "model_parametric.nam").is_file()
+
+
+def resumable_run(run):
+    """Return completed and total epochs for a compatible desktop run."""
+    manifest = read_json(run / "manifest.json")
+    target = manifest.get("requested_epochs")
+    if manifest.get("upstream_revision") != UPSTREAM_REV or type(target) is not int or _finished_phase(run):
+        return None
+    phases = _phases(run, manifest)
+    completed = 0
+    for phase, _ in phases:
+        if _finished_phase(phase):
+            completed += target
+        else:
+            completed += _checkpoint(phase, target)[0]
+            break
+    return (completed, len(phases) * target) if completed else None
+
+
 def run_training(directory, device="auto", epochs=200, batch=4, dry_run=False, architecture=None, input_pad_db=None, warm_start=None, performance=None, performance_profile=None):
-    # Fail unsupported operations visibly, rather than quietly falling back on CPU.
-    # Users can explicitly retry the identical captured dataset with --device cpu.
     out = prepare_run(directory, device, epochs, batch, architecture, input_pad_db, warm_start, performance, performance_profile)
-    print(f"Run folder: {out}", flush=True)
-    print(f"Settings: {read_json(out / 'manifest.json')['device']}, {epochs} epochs, batch {read_json(out / 'manifest.json')['batch_size']}", flush=True)
     if dry_run:
+        manifest = read_json(out / "manifest.json")
+        print(f"Run folder: {out}", flush=True)
+        print(f"Settings: {manifest['device']}, {epochs} epochs, batch {manifest['batch_size']}", flush=True)
         print("Preflight passed; configs saved. No training started.", flush=True)
         return out
-    if not is_dual(read_json(out / "manifest.json")["model_architecture"]):
-        _train_prepared(out)
-        from .playback import qualify_run
-        qualify_run(out)
-        return out
+    return _execute_run(out, resume=False)
+
+
+def resume_training(run):
+    return _execute_run(Path(run).expanduser().resolve(strict=True), resume=True)
+
+
+def _execute_run(out, resume):
+    import fcntl
+
+    manifest_path = out / "manifest.json"
+    if not manifest_path.is_file():
+        raise ValueError("Choose a saved run folder under outputs.")
+    with (out / ".training.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError("This run is already training in another process.") from exc
+        manifest = read_json(manifest_path)
+        if resume:
+            saved = resumable_run(out)
+            if saved is None:
+                raise ValueError("This run has no compatible checkpoint with training remaining.")
+            select_device(manifest["device"])
+            for path, digest in manifest["audio_sha256"].items():
+                if _audio_hash(path) != digest:
+                    raise ValueError(f"Training audio changed since this run started: {path}")
+            print(f"Resuming after {saved[0]} of {saved[1]} epochs.", flush=True)
+
+        request = out / PAUSE_REQUEST
+        request.unlink(missing_ok=True)
+        print(f"Run folder: {out}", flush=True)
+        print(f"Settings: {manifest['device']}, {manifest['requested_epochs']} epochs, "
+              f"batch {manifest['batch_size']}", flush=True)
+        try:
+            paused = _run_phases(out, manifest, request, resume)
+            if not paused:
+                from .playback import qualify_run
+                qualify_run(out)
+            return out
+        finally:
+            request.unlink(missing_ok=True)
+
+
+def _run_phases(out, manifest, request, resume):
     from nam.capture.project import atomic_write_json
-    from .bundle import bundle_a2
-    atomic_write_json(out / "status.json", {"status": "running"})
+
+    phases = _phases(out, manifest)
+    epochs = manifest["requested_epochs"]
+    dual = len(phases) > 1
+    if dual:
+        atomic_write_json(out / "status.json", {"status": "running"})
     try:
-        metrics = {}
-        for index, tier in enumerate(("standard", "nano")):
-            print(f"Training tier: {tier.capitalize()} · {epochs} epochs", flush=True)
-            child = out / "tiers" / tier
-            _train_prepared(child, tier.capitalize(), index * epochs, 2 * epochs)
-            metrics[tier] = read_json(child / "metrics.json")
-        bundle_a2(out / "tiers/standard/model_parametric.nam", out / "tiers/nano/model_parametric.nam",
-                  out / "model_parametric.nam")
-        atomic_write_json(out / "metrics.json", {"tiers": metrics})
-        atomic_write_json(out / "status.json", {"status": "exported"})
-        print(f"Model exported: {out / 'model_parametric.nam'} · Standard + Nano", flush=True)
+        for index, (phase, tier) in enumerate(phases):
+            if resume and _finished_phase(phase):
+                continue
+            if tier:
+                print(f"Training tier: {tier} · {epochs} epochs", flush=True)
+            checkpoint = _checkpoint(phase, epochs)[1] if resume else None
+            paused = _train_prepared(phase, tier, index * epochs, len(phases) * epochs,
+                                     checkpoint=checkpoint, pause_request=request)
+            if paused or (index + 1 < len(phases) and request.is_file()):
+                completed = index * epochs + (paused or epochs)
+                atomic_write_json(out / "status.json", {"status": "paused", "completed_epochs": completed,
+                                                        "total_epochs": len(phases) * epochs})
+                print(f"Training paused after epoch {completed}.", flush=True)
+                return True
+        if dual:
+            from .bundle import bundle_a2
+            bundle_a2(out / "tiers/standard/model_parametric.nam", out / "tiers/nano/model_parametric.nam",
+                      out / "model_parametric.nam")
+            metrics = {tier.lower(): read_json(phase / "metrics.json") for phase, tier in phases}
+            atomic_write_json(out / "metrics.json", {"tiers": metrics})
+            atomic_write_json(out / "status.json", {"status": "exported"})
+            print(f"Model exported: {out / 'model_parametric.nam'} · Standard + Nano", flush=True)
     except BaseException as exc:
         atomic_write_json(out / "status.json", {"status": "failed_or_interrupted", "error": str(exc)})
         raise
     finally:
-        with (out / "training.log").open("w") as combined_log:
-            for tier in ("standard", "nano"):
-                log = out / "tiers" / tier / "training.log"
-                if log.is_file():
-                    combined_log.write(f"\n{tier.capitalize()}\n")
-                    with log.open() as source:
-                        for line in source:
-                            combined_log.write(line)
-    from .playback import qualify_run
-    qualify_run(out)
-    return out
+        if dual:
+            with (out / "training.log").open("w") as combined_log:
+                for phase, tier in phases:
+                    log = phase / "training.log"
+                    if log.is_file():
+                        combined_log.write(f"\n{tier}\n")
+                        with log.open() as source:
+                            combined_log.writelines(source)
+    return False
 
 
-def _train_prepared(out, tier="", epoch_offset=0, total_epochs=None):
+def _train_prepared(out, tier="", epoch_offset=0, total_epochs=None, *, checkpoint=None, pause_request=None):
     os.environ.setdefault("MPLBACKEND", "Agg")
     from nam.train import parametric as trainer_module
+    from nam.capture.project import atomic_write_json
     import pytorch_lightning as pl
 
+    learning = read_json(out / "learning.json")
+    if checkpoint is not None:
+        learning.setdefault("trainer_fit_kwargs", {})["ckpt_path"] = str(checkpoint)
+
     class Progress(pl.Callback):
+        pause_epoch = None
+
         def on_train_epoch_start(self, trainer, module):
             print(f"Epoch {epoch_offset + trainer.current_epoch + 1}/{total_epochs or trainer.max_epochs} started"
                   + (f" · {tier}" if tier else ""), flush=True)
@@ -276,8 +382,11 @@ def _train_prepared(out, tier="", epoch_offset=0, total_epochs=None):
                     import math
                     if math.isfinite(number):
                         saved_metrics[key] = number
-            from nam.capture.project import atomic_write_json
             atomic_write_json(out / "metrics.json", saved_metrics)
+            if pause_request is not None and pause_request.is_file():
+                self.pause_epoch = trainer.current_epoch + 1
+                if self.pause_epoch < trainer.max_epochs:
+                    trainer.should_stop = True
             print(f"Epoch {epoch_offset + trainer.current_epoch + 1} finished. "
                   + (f"{tier}: " if tier else "") + ", ".join(metrics), flush=True)
 
@@ -299,8 +408,7 @@ def _train_prepared(out, tier="", epoch_offset=0, total_epochs=None):
 
     # This pinned trainer builds callbacks internally. Add progress without modifying
     # its source or replacing checkpoint/validation callbacks. Restore after the run.
-    state = {"status": "running"}
-    (out / "status.json").write_text(json.dumps(state))
+    atomic_write_json(out / "status.json", {"status": "running"})
     create_callbacks = trainer_module._create_parametric_callbacks
     original_export = trainer_module._export_parametric
     if is_film(read_json(out / "manifest.json")["model_architecture"]):
@@ -313,35 +421,56 @@ def _train_prepared(out, tier="", epoch_offset=0, total_epochs=None):
         def on_fit_start(self, trainer, module):
             # Lightning restores the optimizer/checkpoint after model construction;
             # never overwrite a restored checkpoint on resume.
-            if read_json(out / 'learning.json').get('trainer_fit_kwargs', {}).get('ckpt_path'):
+            if learning.get("trainer_fit_kwargs", {}).get("ckpt_path"):
                 return
             from .warm_start import initialize
             initialize(trainer_module._get_parametric_net(module), out / 'warm_start.nam',
                        manifest['warm_start']['source_sha256'])
             print('Initialized fine-tuning from the raw NAM; targets retain raw recording units.', flush=True)
-    callbacks = [Progress(), *([WarmStart()] if manifest.get('warm_start') else [])]
+    progress = Progress()
+    callbacks = [progress, *([WarmStart()] if manifest.get('warm_start') else [])]
     patience = manifest.get('performance', {}).get('early_stopping_patience', 0)
     if patience:
         callbacks.append(pl.callbacks.EarlyStopping(monitor='val_loss', mode='min',
                          patience=patience, min_delta=1e-5, check_finite=True))
-    trainer_module._create_parametric_callbacks = lambda *a, **kw: [*create_callbacks(*a, **kw), *callbacks]
+    def configure_callbacks(*args, **kwargs):
+        original = create_callbacks(*args, **kwargs)
+        for callback in original:
+            if isinstance(callback, pl.callbacks.ModelCheckpoint):
+                # Write the restart checkpoint at epoch end even with sparse validation.
+                if pause_request is not None and callback.filename == "checkpoint_epoch_{epoch:04d}":
+                    callback._save_on_train_epoch_end = True
+                # Preserve best-checkpoint history across Lightning logger versions.
+                if checkpoint is not None:
+                    callback.dirpath = str(checkpoint.parent)
+        return [*original, *callbacks]
+
+    trainer_module._create_parametric_callbacks = configure_callbacks
     try:
-        with (out / "training.log").open("w", buffering=1) as logfile:
+        with (out / "training.log").open("a" if checkpoint else "w", buffering=1) as logfile:
             from .performance import runtime
             with runtime(manifest['device']), redirect_stdout(Tee(sys.stdout, logfile)), redirect_stderr(Tee(sys.stderr, logfile)):
+                if checkpoint is not None:
+                    print(f"\nResuming from {checkpoint.name}", flush=True)
                 trainer_module.main(read_json(out / "data.json"), read_json(out / "model.json"),
-                                    read_json(out / "learning.json"), out, no_show=True, make_plots=False)
+                                    learning, out, no_show=True, make_plots=False)
         if not (out / "model_parametric.nam").is_file():
             raise RuntimeError("Trainer ended without model_parametric.nam. Inspect checkpoints and the log.")
         finish_exports(out)
-    except BaseException as exc:
-        (out / "status.json").write_text(json.dumps({"status": "failed_or_interrupted", "error": str(exc)}))
-        raise
-    else:
-        (out / "status.json").write_text(json.dumps({"status": "exported"}))
+        if progress.pause_epoch is not None and progress.pause_epoch < learning["trainer"]["max_epochs"]:
+            saved, _ = _checkpoint(out, learning["trainer"]["max_epochs"])
+            if saved != progress.pause_epoch:
+                raise RuntimeError("The epoch checkpoint could not be saved.")
+            atomic_write_json(out / "status.json", {"status": "paused", "completed_epochs": saved,
+                                                    "total_epochs": learning["trainer"]["max_epochs"]})
+            return saved
+        atomic_write_json(out / "status.json", {"status": "exported"})
         print(f"Model exported: {out / 'model_parametric.nam'}", flush=True)
         print("Evaluate held-out ESR and listen before treating this model as finished.", flush=True)
+        return None
+    except BaseException as exc:
+        atomic_write_json(out / "status.json", {"status": "failed_or_interrupted", "error": str(exc)})
+        raise
     finally:
         trainer_module._create_parametric_callbacks = create_callbacks
         trainer_module._export_parametric = original_export
-    return out

@@ -52,9 +52,12 @@ def run_model_type(run: Path) -> str:
 
 
 def run_state_text(run: Path) -> str:
+    status = read_json(run / "status.json").get("status", "")
+    if status == "paused":
+        return "Training paused"
     if (run / "model_parametric.nam").is_file():
         return "Model ready"
-    return RUN_STATES.get(read_json(run / "status.json").get("status", ""), "No model")
+    return RUN_STATES.get(status, "No model")
 
 
 def review_checks(review: dict) -> list[bool]:
@@ -184,6 +187,22 @@ class ListenPageMixin:
         folder = self.project_dir / "outputs" if self.project_dir else None
         runs = [p for p in folder.iterdir() if p.is_dir() and (p / "manifest.json").is_file()] if folder and folder.is_dir() else []
         self._runs = sorted(runs, key=lambda p: (p / "manifest.json").stat().st_mtime_ns, reverse=True)
+        from ...training import resumable_run
+
+        previous = self.resume_runs.currentData()
+        self.resume_runs.clear()
+        for run in self._runs:
+            try:
+                progress = resumable_run(run)
+            except (OSError, ValueError):
+                continue
+            if progress:
+                done, total = progress
+                self.resume_runs.addItem(f"{done}/{total} rounds · {run.name}", [str(run), done, total])
+        if previous:
+            index = self.resume_runs.findData(previous)
+            if index >= 0:
+                self.resume_runs.setCurrentIndex(index)
         if self._selected_run not in self._runs:
             with_model = [r for r in self._runs if qualified_model(r) is not None]
             self._selected_run = (with_model or self._runs or [None])[0]
@@ -219,7 +238,10 @@ class ListenPageMixin:
             parts = (run_model_type(exported), controls, f"trained {trained}")
             self.model_details.setText(" · ".join(p for p in parts if p))
         state = read_json(run / "status.json") if run else {}
-        self.review_status.setText("" if exported else state.get("error", "Train a model on the Train page first."))
+        if state.get("status") == "paused":
+            self.review_status.setText("Training is paused. Resume this run from Train.")
+        else:
+            self.review_status.setText("" if exported else state.get("error", "Train a model on the Train page first."))
         self.review_metric.setText("\n".join(metric_lines(read_json(run / "metrics.json") if run else {})))
         checks = review_checks(read_json(run / "review.json")) if run else [False, False]
         for check, value in zip(self.listen_checks, checks):

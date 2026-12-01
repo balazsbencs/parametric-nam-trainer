@@ -226,6 +226,9 @@ def _qualify_run(run, input_pad_db=None):
         final.replace(destination / "previous-qualified.json")
     manifest = read_json(run / "manifest.json")
     try:
+        status = run / "status.json"
+        if status.is_file() and read_json(status).get("status") == "paused":
+            raise ValueError("Resume training and finish this run before qualifying it.")
         calibration = manifest.get("playback_calibration", {})
         if not isinstance(calibration, dict):
             raise ValueError("Saved input mapping is invalid. Confirm it again before qualifying this run.")
