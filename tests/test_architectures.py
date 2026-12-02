@@ -67,7 +67,7 @@ def test_combined_training_exports_both_tiers_and_switches(project):
 def test_combined_interruption_retains_first_tier_without_final_export(project, monkeypatch, architecture):
     import parametric_mac.training as training
     longer_audio(project)
-    def interrupted(out, tier, *args):
+    def interrupted(out, tier, *args, **kwargs):
         if tier == "Nano":
             raise KeyboardInterrupt("test interruption")
         (out / "model_parametric.nam").write_text("{}")

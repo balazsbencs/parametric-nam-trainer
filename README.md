@@ -156,7 +156,11 @@ FiLM training and its raw format remain available for research, but Listen block
 .venv/bin/parametric train "/path/to/pedal project" --architecture film-nano --epochs 1
 ```
 
-`--dry-run` performs preflight and saves run configs without training. Training rebuilds configs from the latest saved capture project. The Mac execution profile uses float32, no `torch.compile`, and no worker processes. Stop allows a graceful interrupt, with a 15-second forced-stop limit; checkpoint resuming is not exposed in this version.
+`--dry-run` performs preflight and saves run configs without training. Training rebuilds configs from the latest saved capture project. The Mac execution profile uses float32, no `torch.compile`, and no worker processes. Stop allows a graceful interrupt, with a 15-second forced-stop limit.
+
+To continue later, click **Pause training** and wait for **Paused** before closing. The app saves the current round’s checkpoint. Reopen the same project, go to Train, choose the saved run and click **Resume training**. The app uses that run’s original settings and verifies the recordings against its saved hashes. Combined runs keep completed sizes and continue from the saved round in the active size.
+
+From Terminal, use `.venv/bin/python -m parametric_mac resume /path/to/project/outputs/RUN_FOLDER`.
 
 `--architecture a2-dual|auto|a2-standard|a2-nano` overrides the saved profile for that command. Omit it to use the project's choice; config-only projects without a saved choice retain the current recipe. Original source configs remain unchanged. `--dry-run` in combined mode saves both tier configurations.
 
